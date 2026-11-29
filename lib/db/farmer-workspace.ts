@@ -202,6 +202,47 @@ export async function getFarmerWorkspace(): Promise<FarmerWorkspace> {
   }
 }
 
+export type FarmerReportFilters = { dateFrom?: string | null; dateTo?: string | null; milkType?: string | null; shift?: string | null }
+
+export async function getFarmerReport(filters: FarmerReportFilters) {
+  const datePattern = /^\d{4}-\d{2}-\d{2}$/
+  const dateFrom = filters.dateFrom && datePattern.test(filters.dateFrom) ? filters.dateFrom : null
+  const dateTo = filters.dateTo && datePattern.test(filters.dateTo) ? filters.dateTo : null
+  const milkType = filters.milkType === 'cow' || filters.milkType === 'buffalo' ? filters.milkType : null
+  const shift = filters.shift === 'morning' || filters.shift === 'evening' ? filters.shift : null
+  const result = await db.execute(sql`SELECT id, farmer_id, collection_number, receipt_id, sample_number, collection_center_id, collection_center, collected_at, collection_date, session, milk_type, quantity_litres, fat_percent, snf_percent, clr, rate_per_litre, total_amount, collection_mode, edited, status FROM kl_farmer_collections
+    WHERE farmer_id = ${FARMER_USER_ID}
+      AND (${dateFrom}::date IS NULL OR collection_date >= ${dateFrom}::date)
+      AND (${dateTo}::date IS NULL OR collection_date <= ${dateTo}::date)
+      AND (${milkType}::text IS NULL OR milk_type = ${milkType}::text)
+      AND (${shift}::text IS NULL OR session = ${shift}::text)
+    ORDER BY collected_at DESC`)
+  const collections = (result.rows as Record<string, unknown>[]).map(collection)
+  const total = (key: 'quantity_litres' | 'total_amount') => collections.reduce((value, row) => value + Number(row[key]), 0)
+  const mean = (key: 'fat_percent' | 'snf_percent') => collections.length ? collections.reduce((value, row) => value + Number(row[key]), 0) / collections.length : 0
+  const byMonth = new Map<string, { quantity: number; earnings: number; sessions: number }>()
+  const byMilkType = { cow: 0, buffalo: 0 }
+  const byShift = { morning: 0, evening: 0 }
+  for (const row of collections) {
+    const key = row.collection_date.slice(0, 7)
+    const current = byMonth.get(key) ?? { quantity: 0, earnings: 0, sessions: 0 }
+    current.quantity += Number(row.quantity_litres)
+    current.earnings += Number(row.total_amount)
+    current.sessions += 1
+    byMonth.set(key, current)
+    byMilkType[row.milk_type] += Number(row.quantity_litres)
+    byShift[row.session] += Number(row.quantity_litres)
+  }
+  return {
+    total_sessions: collections.length, total_quantity: total('quantity_litres').toFixed(2), total_earnings: total('total_amount').toFixed(2),
+    average_fat: mean('fat_percent').toFixed(2), average_snf: mean('snf_percent').toFixed(2),
+    by_milk_type: Object.fromEntries(Object.entries(byMilkType).map(([key, value]) => [key, value.toFixed(2)])),
+    by_shift: Object.fromEntries(Object.entries(byShift).map(([key, value]) => [key, value.toFixed(2)])),
+    monthly: [...byMonth.entries()].sort(([a], [b]) => a.localeCompare(b)).map(([month, value]) => ({ month, quantity: value.quantity.toFixed(2), earnings: value.earnings.toFixed(2), sessions: value.sessions })),
+    collections,
+  }
+}
+
 export async function getFarmerCalendar(month: string, selectedDate: string | null, shift: string | null) {
   if (!/^\d{4}-(0[1-9]|1[0-2])$/.test(month)) throw new Error('Invalid calendar month.')
   const start = `${month}-01`

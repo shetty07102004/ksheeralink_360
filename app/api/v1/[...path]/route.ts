@@ -2,7 +2,7 @@ import { randomUUID } from 'node:crypto'
 import { NextRequest, NextResponse } from 'next/server'
 import { sql } from 'drizzle-orm'
 import { db } from '@/lib/db'
-import { getFarmerCalendar, getFarmerWorkspace } from '@/lib/db/farmer-workspace'
+import { getFarmerCalendar, getFarmerReport, getFarmerWorkspace } from '@/lib/db/farmer-workspace'
 
 export const runtime = 'nodejs'
 
@@ -319,6 +319,58 @@ async function handleFarmerDemoAction(request: NextRequest, route: string) {
     const id = randomUUID()
     await db.execute(sql`INSERT INTO kl_farmer_feedback (id, farmer_id, feature_name, message, status) VALUES (${id}, ${DEMO_FARMER_USER_ID}, ${feature}, ${message}, 'received')`)
     return NextResponse.json({ id, status: 'received', demo: true }, { status: 201 })
+  }
+
+  const datePattern = /^\d{4}-\d{2}-\d{2}$/
+  const timePattern = /^([01]\d|2[0-3]):[0-5]\d$/
+  const todayIso = new Date().toISOString().slice(0, 10)
+
+  if (method === 'POST' && route === 'farmers/me/appointments') {
+    const body = await parseBody()
+    const livestockId = typeof body?.livestock_id === 'string' ? body.livestock_id : ''
+    const appointmentType = typeof body?.appointment_type === 'string' ? body.appointment_type : ''
+    const appointmentDate = typeof body?.appointment_date === 'string' ? body.appointment_date : ''
+    const startTime = typeof body?.start_time === 'string' ? body.start_time.slice(0, 5) : ''
+    const description = typeof body?.issue_description === 'string' ? body.issue_description.trim() : ''
+    if (!body || !livestockId || !appointmentType || appointmentType.length > 60 || !/^[a-z_]+$/.test(appointmentType) || !datePattern.test(appointmentDate) || appointmentDate < todayIso || !timePattern.test(startTime) || description.length < 5 || description.length > 2000) {
+      return NextResponse.json({ detail: 'Choose an animal, appointment type, a future date and time, and describe the issue (at least 5 characters).' }, { status: 400 })
+    }
+    const animal = await db.execute(sql`SELECT id, tag_number, name FROM kl_farmer_livestock WHERE id = ${livestockId} AND farmer_id = ${DEMO_FARMER_USER_ID} LIMIT 1`)
+    const row = animal.rows[0] as JsonRecord | undefined
+    if (!row) return NextResponse.json({ detail: 'The selected animal was not found in your livestock records.' }, { status: 404 })
+    const id = randomUUID()
+    await db.execute(sql`INSERT INTO kl_farmer_appointments (id, farmer_id, livestock_id, livestock_tag, livestock_name, appointment_type, appointment_date, start_time, issue_description, status)
+      VALUES (${id}, ${DEMO_FARMER_USER_ID}, ${livestockId}, ${String(row.tag_number)}, ${String(row.name)}, ${appointmentType}, ${appointmentDate}::date, ${startTime}::time, ${description}, 'requested')`)
+    return NextResponse.json({ id, status: 'requested', demo: true }, { status: 201 })
+  }
+
+  const appointmentAction = route.match(/^farmers\/me\/appointments\/([^/]+)\/(cancel|reschedule)$/)
+  if (method === 'PATCH' && appointmentAction) {
+    const appointmentId = decodeURIComponent(appointmentAction[1])
+    const action = appointmentAction[2]
+    const existing = await db.execute(sql`SELECT status FROM kl_farmer_appointments WHERE id = ${appointmentId} AND farmer_id = ${DEMO_FARMER_USER_ID} LIMIT 1`)
+    const current = existing.rows[0] as JsonRecord | undefined
+    if (!current) return NextResponse.json({ detail: 'Appointment request not found.' }, { status: 404 })
+    if (['cancelled', 'completed'].includes(String(current.status))) {
+      return NextResponse.json({ detail: `This appointment is already ${String(current.status)} and cannot be changed.` }, { status: 409 })
+    }
+    if (action === 'cancel') {
+      await db.execute(sql`UPDATE kl_farmer_appointments SET status = 'cancelled', updated_at = CURRENT_TIMESTAMP WHERE id = ${appointmentId} AND farmer_id = ${DEMO_FARMER_USER_ID}`)
+      return NextResponse.json({ id: appointmentId, status: 'cancelled' })
+    }
+    const body = await parseBody()
+    const appointmentDate = typeof body?.appointment_date === 'string' ? body.appointment_date : ''
+    const startTime = typeof body?.start_time === 'string' ? body.start_time.slice(0, 5) : ''
+    if (!datePattern.test(appointmentDate) || appointmentDate < todayIso || !timePattern.test(startTime)) {
+      return NextResponse.json({ detail: 'Choose a valid future date and time to reschedule.' }, { status: 400 })
+    }
+    await db.execute(sql`UPDATE kl_farmer_appointments SET appointment_date = ${appointmentDate}::date, start_time = ${startTime}::time, status = 'requested', updated_at = CURRENT_TIMESTAMP WHERE id = ${appointmentId} AND farmer_id = ${DEMO_FARMER_USER_ID}`)
+    return NextResponse.json({ id: appointmentId, status: 'requested' })
+  }
+
+  if (method === 'GET' && route === 'farmers/me/reports') {
+    const params = request.nextUrl.searchParams
+    return NextResponse.json(await getFarmerReport({ dateFrom: params.get('date_from'), dateTo: params.get('date_to'), milkType: params.get('milk_type'), shift: params.get('shift') }), { headers: { 'Cache-Control': 'no-store' } })
   }
 
   return null
